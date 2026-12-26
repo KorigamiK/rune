@@ -21,10 +21,19 @@ pub(super) fn sd(p: [f32; 2], h: [f32; 2], radii: [f32; 4]) -> f32 {
     q[0].max(q[1]).min(0.0) + sqrtf(a * a + b * b) - r
 }
 pub(super) fn sd_slanted(p: [f32; 2], h: [f32; 2], radii: [f32; 4], slant: f32) -> f32 {
-    if slant == 0.0 || !slant.is_finite() || h[1] <= 0.0 {
+    if slant == 0.0
+        || !slant.is_finite()
+        || !h[0].is_finite()
+        || !h[1].is_finite()
+        || h[0] <= 0.0
+        || h[1] <= 0.0
+    {
         return sd(p, h, radii);
     }
     let max_t = h[0] / h[1];
+    if !max_t.is_finite() || max_t <= 0.0 {
+        return sd(p, h, radii);
+    }
     let t = slant.clamp(-max_t, max_t);
     let hx = (h[0] - t.abs() * h[1]).max(0.0);
     let c = 1.0 / sqrtf(1.0 + t * t);
