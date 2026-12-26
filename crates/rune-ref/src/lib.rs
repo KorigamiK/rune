@@ -87,6 +87,69 @@ pub struct Scene {
 const MAX_LAYER_DEPTH: usize = 16;
 /// Maximum width or height (in device pixels) of a single offscreen layer target.
 pub(crate) const MAX_LAYER_TARGET_DIM: u32 = 8192;
+/// Maximum live offscreen layer pixels across the active recursion stack (`64 MiPx`, matching
+/// one `MAX_LAYER_TARGET_DIM × MAX_LAYER_TARGET_DIM` target and `rune-svg`'s `DEFAULT_MAX_PIXELS`).
+pub(crate) const MAX_LIVE_LAYER_PIXELS: u64 =
+    (MAX_LAYER_TARGET_DIM as u64) * (MAX_LAYER_TARGET_DIM as u64);
+/// Maximum cumulative offscreen layer pixels allocated across a single render (`4 ×` live cap,
+/// matching `rune-svg`'s `CompileBudget::charge_bytes` anti-thrash rule).
+pub(crate) const MAX_TOTAL_LAYER_PIXELS: u64 = MAX_LIVE_LAYER_PIXELS * 4;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LayerBudget {
+    live_pixels: u64,
+    total_pixels: u64,
+    max_live_pixels: u64,
+    max_total_pixels: u64,
+}
+
+impl LayerBudget {
+    pub(crate) const fn new() -> Self {
+        Self::with_limits(MAX_LIVE_LAYER_PIXELS, MAX_TOTAL_LAYER_PIXELS)
+    }
+
+    pub(crate) const fn with_limits(max_live_pixels: u64, max_total_pixels: u64) -> Self {
+        Self {
+            live_pixels: 0,
+            total_pixels: 0,
+            max_live_pixels,
+            max_total_pixels,
+        }
+    }
+
+    /// Reserves `lw * lh` offscreen layer pixels if doing so stays within both the live peak and
+    /// cumulative budgets. Returns the reserved pixel count to pass to [`Self::release`] once the
+    /// layer's buffers are dropped.
+    pub(crate) fn try_reserve(&mut self, lw: u32, lh: u32) -> Option<u64> {
+        let pixels = u64::from(lw).checked_mul(u64::from(lh))?;
+        usize::try_from(pixels).ok()?;
+        let next_live = self.live_pixels.checked_add(pixels)?;
+        if next_live > self.max_live_pixels {
+            return None;
+        }
+        let next_total = self.total_pixels.checked_add(pixels)?;
+        if next_total > self.max_total_pixels {
+            return None;
+        }
+        self.live_pixels = next_live;
+        self.total_pixels = next_total;
+        Some(pixels)
+    }
+
+    pub(crate) fn release(&mut self, pixels: u64) {
+        self.live_pixels = self.live_pixels.saturating_sub(pixels);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_pixels(&self) -> u64 {
+        self.live_pixels
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_pixels(&self) -> u64 {
+        self.total_pixels
+    }
+}
 
 pub struct Frame {
     pub width: u32,
@@ -109,6 +172,11 @@ impl Frame {
 
     /// No allocations after Frame construction unless isolated/cached layers are present. Scene must pass validate().
     pub fn render(&mut self, scene: &Scene) {
+        let mut budget = LayerBudget::new();
+        self.render_with_budget(scene, &mut budget);
+    }
+
+    pub(crate) fn render_with_budget(&mut self, scene: &Scene, budget: &mut LayerBudget) {
         assert_eq!((self.width, self.height), (scene.width, scene.height));
         let clear = encode(scene.clear);
         for pixel in self.rgba.as_chunks_mut::<4>().0 {
@@ -129,9 +197,12 @@ impl Frame {
             0..scene.primitives.len(),
             layer::LayerCtx::root((self.width, self.height)),
             false,
+            0,
+            budget,
         );
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn render_range(
         mut target: Target<'_>,
         mut owners: Option<&mut [Option<usize>]>,
@@ -139,6 +210,8 @@ impl Frame {
         range: std::ops::Range<usize>,
         ctx: layer::LayerCtx,
         additive: bool,
+        depth: usize,
+        budget: &mut LayerBudget,
     ) {
         let (mut cursor, end) = (range.start, range.end);
         let [ox, oy] = target.origin;
@@ -148,6 +221,10 @@ impl Frame {
             let p = &scene.primitives[cursor];
             if p.params[1] == 8.0 {
                 let close = layer::find_layer_close(&scene.primitives, cursor, end);
+                if depth >= MAX_LAYER_DEPTH {
+                    cursor = close + 1;
+                    continue;
+                }
                 if layer::is_inline_layer(p, additive) {
                     let sub_scissor = if p.clip == NO_CLIP {
                         scissor
@@ -162,12 +239,16 @@ impl Frame {
                             cursor + 1..close,
                             ctx.inline_child(p.clip),
                             false,
+                            depth + 1,
+                            budget,
                         );
                     }
                 } else if p.fill[3] > 0.0 {
                     let scope = layer::plan_scope(&scene.primitives, cursor, close, ctx);
-                    if let Some(([lx, ly, rx, ry], lw, lh)) = checked_layer_target(&scope) {
-                        let len = lw as usize * lh as usize;
+                    if let Some(([lx, ly, rx, ry], lw, lh)) = checked_layer_target(&scope)
+                        && let Some(reserved) = budget.try_reserve(lw, lh)
+                    {
+                        let len = reserved as usize;
                         // Isolated layers accumulate in linear float (matching GPU Rgba16Float);
                         // PlusLighter blends children additively inside and saturates before compositing.
                         let layer_additive = p.params[0] == 1.0;
@@ -185,6 +266,8 @@ impl Frame {
                             cursor + 1..close,
                             scope.child_ctx,
                             layer_additive,
+                            depth + 1,
+                            budget,
                         );
                         let perspective = layer::layer_perspective(p);
                         let persp_inv = perspective.and_then(layer::invert_homography);
@@ -323,6 +406,9 @@ impl Frame {
                                 }
                             }
                         }
+                        drop(layer_buf);
+                        drop(layer_owners);
+                        budget.release(reserved);
                     }
                 }
                 cursor = close + 1;
