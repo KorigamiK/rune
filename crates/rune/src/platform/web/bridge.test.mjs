@@ -13044,6 +13044,7 @@ test('browserShortcut covers macOS/non-macOS browser chords, Emacs Ctrl separati
         bridge.sync(lin.h, 'field', 'hello', 0, 5, 5, false);
         bridge.activate(lin.h);
         assert.equal(dispatchKeydown(lin.h.textarea, { key: 'u', code: 'KeyU', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true }), true);
         assert.equal(dispatchKeydown(lin.h.textarea, { key: 'b', code: 'KeyB', ctrlKey: true }), true);
         assert.equal(dispatchKeydown(lin.h.textarea, { key: 'F11', code: 'F11' }), true);
         assert.equal(dispatchKeydown(lin.h.textarea, { key: 'ArrowLeft', code: 'ArrowLeft', altKey: true }), false);
@@ -13127,6 +13128,50 @@ test('browserShortcut covers macOS/non-macOS browser chords, Emacs Ctrl separati
     }
 });
 
+test('macOS Control arrows use the focused DOM selection without a second Rune caret move', () => {
+    const { doc, body } = installDom({ platform: 'MacIntel' });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)));
+    try {
+        for (const singleLine of [false, true]) {
+            for (const key of ['ArrowLeft', 'ArrowRight']) {
+                for (const shiftKey of [false, true]) {
+                    const left = key === 'ArrowLeft';
+                    const from = left ? 7 : 0;
+                    const focus = left ? 4 : 3;
+                    const anchor = shiftKey ? from : focus;
+                    bridge.sync(h, 'field', 'one two', 0, from, from, false, singleLine);
+                    bridge.activate(h);
+                    const field = h.field;
+                    events.length = 0;
+                    assert.equal(dispatchKeydown(field, { key, code: key, ctrlKey: true, shiftKey }), false);
+                    assert.deepEqual(events, []);
+                    // Simulate Firefox applying moveWordBackward:/moveWordForward: with optional Shift.
+                    field.setSelectionRange(Math.min(anchor, focus), Math.max(anchor, focus),
+                        anchor > focus ? 'backward' : 'forward');
+                    field.dispatchEvent({ type: 'selectionchange' });
+                    doc.dispatchEvent({ type: 'selectionchange' });
+                    assert.deepEqual(events, [
+                        { kind: 'selection', key: 'field', base: 0, expected: 'one two', anchor, focus },
+                    ]);
+                }
+            }
+        }
+        const ctrlLeft = { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true };
+        bridge.sync(h, 'field', 'one two', 0, 7, 7, false);
+        bridge.activate(h);
+        h.clamped = true;
+        assert.equal(dispatchKeydown(h.field, ctrlLeft), true);
+        bridge.sync(h, 'secret', '', 0, 0, 0, true);
+        bridge.activate(h);
+        assert.equal(dispatchKeydown(h.password, ctrlLeft), true);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
 test('keydown defers preventDefault on unconsumed macOS Control chords in active text fields', () => {
     const mountWith = ({ platform, automation = false }) => {
         const { doc, body } = installDom({ platform });
@@ -13203,7 +13248,10 @@ test('keydown defers preventDefault on unconsumed macOS Control chords in active
         // 4. Editing, delete, function, media, modifier, dead/IME, and Cmd+Ctrl chords stay prevented.
         for (const ev of [
             { key: 'Enter', code: 'Enter', ctrlKey: true },
-            { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true },
+            { key: 'ArrowLeft', code: 'ArrowLeft' },
+            { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true, altKey: true },
+            { key: 'ArrowRight', code: 'ArrowRight', ctrlKey: true, metaKey: true },
+            { key: 'ArrowUp', code: 'ArrowUp', ctrlKey: true },
             { key: 'Backspace', code: 'Backspace', ctrlKey: true },
             { key: 'Delete', code: 'Delete', ctrlKey: true },
             { key: 'F1', code: 'F1', ctrlKey: true },

@@ -1,0 +1,1 @@
+- Web: focused macOS text fields now honor native Control-Left/Right word movement and Control-Shift-Left/Right selection bindings in `DefaultKeyBinding.dict`.

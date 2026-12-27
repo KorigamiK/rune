@@ -2090,6 +2090,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             // On Windows European layouts AltGr sets both ctrlKey and altKey; let those characters type.
             const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
+            // Let Cocoa bindings move or extend the selection via syncFieldSelection. Forwarding
+            // the arrow to Rune as well would move by one character before the native word move.
+            // Passwords and clamped selections don't have a faithful DOM selection to navigate.
+            if (chord && event.ctrlKey && !event.metaKey && !event.altKey
+                && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+                && inField && !isSecure && !h.clamped && isMac() && !(navigator.maxTouchPoints > 1)
+                && activeElementIn(h) === field && field.value === h.domValue) return;
             const editing = [...FIELD_NAV_KEYS];
             if (!inField) {
                 // A hidden proxy can still hold DOM focus for a turn after Rune focus leaves text
